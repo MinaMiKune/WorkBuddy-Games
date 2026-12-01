@@ -1,0 +1,1057 @@
+{
+  "_meta": {
+    "schemaVersion": 1,
+    "owner": "quality-lead（严守真）",
+    "taskId": "P5-QA-01",
+    "purpose": "规则引擎（03）的数据驱动验收矩阵。每条用例只读 JSON 即可手工复算，不需要读 TypeScript，也不需要跑物理。",
+    "sourceOfTruth": [
+      "design/gdd/03-rules-engine.md（判定唯一真源：§2.2 F1/F2/F3、§2.3 定组、§2.4 延续、§2.5–2.6 E0/E1/E2 与归位、§2.7 自由球放置、§2.8 不判定清单、§2.9 开球、§2.10 编号、§2.11 优先级与执行顺序、§8 验收 R-1..R-23）",
+      "design/concept.md 附录 A（A.1 快照 / A.2 犯规 / A.3 延续与 A.3.1 定组 / A.4 E0–E3）与 §10-13",
+      "design/gdd/01-table-and-physics.md（袋口表 §2.4、库边段 §2.3、球半径 r=1/88、事件流 §6.3）"
+    ],
+    "eventSchema": {
+      "canonical": "以代码为准（team-lead 裁决 2026-12-02 #1）。核验结果：src/core/physics/types.ts 已使用 `type: 'BallBallCollision' | 'BallRailContact' | 'BallPocketed'`，`rail: RailId`（字符串）、`pocket: PocketId`（字符串）；src/ 下不存在任何 `kind:'ball-ball'` 一类字面量。即代码现与 00 §6 契约3 完全一致，本矩阵无需改动。",
+      "shapes": {
+        "BallBallCollision": "{ type:'BallBallCollision', a:BallId, b:BallId, t:number, speed?:number }（a = 较小 id；母球参与时 a 或 b 为 0）",
+        "BallRailContact": "{ type:'BallRailContact', ball:BallId, rail:RailId, t:number, speed?:number }",
+        "BallPocketed": "{ type:'BallPocketed', ball:BallId, pocket:PocketId, t:number }"
+      },
+      "t": "该杆开始以来的模拟时间（秒），单调不减；同 t 多事件存在（见 R-GRP-03）",
+      "railIds": ["TOP_L", "TOP_R", "BOTTOM_L", "BOTTOM_R", "LEFT", "RIGHT"],
+      "pocketIds": ["C_TL", "C_TR", "C_BL", "C_BR", "S_T", "S_B"],
+      "strictness": "failOnUnknownKind: true —— 每条事件的判别字段（当前为 `type`）必须落在已知集合内，否则加载器**立即抛错**（带 case id + 事件下标），不得静默跳过。理由：静默跳过会让矩阵『跑完全绿但一条没执行』。加载器同时用 TS 类型断言（fixture 事件可赋值给 `PhysicsEvent`）把这条约束钉在编译期。",
+      "adapterNote": "当前无需适配层：fixture 的事件形状与 `src/core/physics/types.ts` 的 `PhysicsEvent` 逐字段一致（`type` / `a` / `b` / `ball` / `rail` / `pocket` / `t`）。若将来改名（例如改回 `kind`），`tests/rules/load-rules-matrix.ts` 的类型断言会先让 `tsc --noEmit` 失败，从而在 CI 入口暴露，而不是等到运行时。"
+    },
+    "ballListRule": "setup.balls 是对象：键 = 球号（字符串），值 = [x, y] 世界坐标（归一化，x∈[0,1] 沿长边、y∈[0,0.5] 沿短边）。**未列出的球号视为 POCKETED（不在台面）**。母球（0）在非放置类用例中必须列出。",
+    "snapshotDerivation": "setup.snapshot 是**击球瞬间**的快照（03 §2.1，物理开始之前），由用例显式给出，不由 setup.balls 反推——因为正则在判定时就该读快照而不是台面现状（这是 R3 / R-F4-04 的全部意义）。加载器应额外断言 snapshot 与 setup.balls 自洽：onEight === (groupOfShooter!=='OPEN' && 该组 ON_TABLE 球数为 0)，并断言 groupOfShooter === (state.group[shooter] ?? 'OPEN')。",
+    "stateFieldNote": "setup.state 对应 03 §3 的 GameState 子集：group: [Group|null, Group|null]（下标 = 玩家号）、turn、isBreakShot、winner、pendingBallInHand（= 本杆开始时是否处于自由球状态）、shotIndex。",
+    "nextTurnRule": "expected.nextTurn 仅在 outcome 为 'NONE' 或 'RESPOT_EIGHT' 时有约束意义（04 §2.2 T17/T19 消费）；outcome 为 'WIN'/'LOSE' 时置 null 且不作断言（T16 直接进 GAME_OVER，不读该字段）。",
+    "continueTurnRule": "同上：outcome 为 'WIN'/'LOSE' 时置 null 且不作断言。",
+    "ballInHandRule": "按 03 §2.11.3 第 7 步，ballInHand === hasFoul（无条件）。因此终局用例（含 LOSE + 犯规）也会为 true，但其后果被 04 T16 的 GAME_OVER 吸收，不进入 AWAITING_PLACEMENT——断言只比字段值，不比状态机去向。",
+    "foulsOrderRule": "expected.fouls 按 03 §2.2 的**文案优先级**排序（F2-01 > F2-03 > F2-02 > F1-01 > F3-01），与判定无关，但 verdict.fouls 要求已排序（03 §3 ShotVerdict 注释）。",
+    "respotRule": "expected.respot.expectedPos 按 03 §2.6 的候选序列计算：① 脚点 (0.75,0.25)；② 从 x=0.75 起每 +d 递增（d=1/44），直到 x+r > 1−r；③ 若仍无空位改向 −x。『空位』= 与任何 ON_TABLE 球心距 ≥ 2r。计算时**排除本杆 events 中已落袋的球**（黑 8 自己已落袋，不参与占位判断）。",
+    "placementRejectReasons": {
+      "OUT_OF_BOUNDS": "03 §2.7 第 1 条：p 不在 [r, 1−r] × [r, 0.5−r] 内",
+      "POCKET_CAPTURE": "§2.7 第 2 条：与某袋口捕获圆心距 < 该袋口捕获半径",
+      "OVERLAP": "§2.7 第 3 条：与某颗 ON_TABLE 球心距 < 2r",
+      "NOT_IN_KITCHEN": "§2.7 第 4 条：isSetupBreak 为真且 p.x > 0.25"
+    },
+    "notesEnum": ["E0_RESPOT", "RESPOT_OVERFLOW", "GROUP_ASSIGNED", "RULE_STATE_MISMATCH"],
+    "derivedButUnconsumed": {"snapshot.ballsRemaining": "03 §2.2–§2.5 的任何判定都未读取该字段（待裁决 D-Q9）。矩阵仍按『ON_TABLE 且 id≠0 的球数（含 8 号）』填写，仅供加载器做自洽校验；不得据此断言业务行为。"},
+    "caseCount": 46,
+    "coverage": {
+      "开球合法性（含犯规）": ["R-BRK-01", "R-BRK-02", "R-BRK-03", "R-BRK-04", "R-BRK-05", "R-BRK-10"],
+      "开球进黑 8 / E0-01": ["R-BRK-06", "R-BRK-07", "R-BRK-08", "R-BRK-09"],
+      "定组 A.3.1 四分支": ["R-BRK-09", "R-GRP-01", "R-GRP-02", "R-GRP-03", "R-GRP-04", "R-GRP-05", "R-GRP-06"],
+      "延续 A.3": ["R-BRK-01", "R-BRK-02", "R-CONT-01", "R-CONT-02", "R-F3-02"],
+      "F1 母球落袋": ["R-F1-01", "R-BRK-04", "R-BRK-10", "R-GRP-04"],
+      "F2 首触（含空杆）": ["R-F2-01", "R-F2-02", "R-F2-03", "R-F2-04", "R-F2-05", "R-BRK-03", "R-BRK-05"],
+      "F3 碰库不足": ["R-F3-01"],
+      "多犯同现与文案优先级": ["R-MULTI-01", "R-MULTI-02"],
+      "E1 胜 / F4-01 / F4-02 负": ["R-E1-01", "R-F4-01", "R-F4-02", "R-F4-03", "R-F4-04"],
+      "黑 8 归位": ["R-BRK-06", "R-BRK-07", "R-BRK-08", "R-BRK-09", "R-RESPOT-01"],
+      "自由球放置合法性": [
+        "R-PLACE-01",
+        "R-PLACE-02",
+        "R-PLACE-03",
+        "R-PLACE-04",
+        "R-PLACE-05",
+        "R-PLACE-06",
+        "R-PLACE-07",
+        "R-PLACE-08",
+        "R-PLACE-09"
+      ],
+      "明确不判定的犯规（03 §2.8）": ["R-NEG-01", "R-NEG-02", "R-NEG-03"]
+    },
+    "loaderContract": "预期 API：{ resolveShot(snapshot, events, state) → { verdict, nextState } }（03 §6.2）。断言只比 verdict 的这一组字段：fouls（排序后逐项相等）、groupAssignment、continueTurn、nextTurn、ballInHand、outcome、outcomeCode、winner。放置类用例改调 { isValidCuePlacement(p, balls, isSetupBreak) }（03 §2.7），只比布尔值。",
+    "rulings": {
+      "date": "2026-12-02",
+      "D-Q0": "事件 schema —— team-lead 裁「以代码为准」。核验后代码（src/core/physics/types.ts）已使用 type + rail:RailId 字符串 + pocket:PocketId，与 fixtures 完全一致，**无需改动**。采纳裁定意图：加载器设 failOnUnknownKind:true，未知判别值立即抛错而非跳过。",
+      "D-Q1": "犯规归属 —— 判据变量 = 首触球身份。F2-03 = 未到打黑 8 时首触球为黑 8（含 OPEN）；F2-02 = 已有球组时首触球为对方球组。原 4 条 pendingDecision 已全部转为硬断言。副作用：R-F2-04 由 F2-03 改为 F2-02（见 D-Q1b，03 §8 R-4 原文需同步修订）。",
+      "D-Q6": "首屏 KPI —— 4.0 s / 600 KB gz 作门控，3.5 s / 700 KB 仅作目标值。不涉及本矩阵。",
+      "D-Q10": "键盘 —— 最小键位集（Tab 可达 / Space 蓄力 / Esc 暂停）由 team-lead 指定，用例见 test-plan 的 I-KB-07 与附录 C.1。不涉及本矩阵。",
+      "D-Q11": "已过期 —— 06/07/08/09 四份 GDD 已落盘（GDD 现 11 个文件）；07 的 M-1..M-12 与 08 的 T-1..T-12 已在 test-plan §2.2.8 建立映射。"
+    }
+  },
+  "cases": [
+    {
+      "id": "R-BRK-01",
+      "kind": "rules",
+      "desc": "开球杆：首触合法（OPEN 下 11 号 ≠ 8）+ 碰库 + 进一颗实色 → 无犯规、不定组、继续击球（开球后台面仍 OPEN）",
+      "basis": "03 §2.9（开球：定组不做、进了≥1 颗非 8 号球且无犯规→继续）+ §2.11.3 分支1 + §8 R-9",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "3": [0.55, 0.33], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.008},
+        {"type": "BallRailContact", "ball": 11, "rail": "TOP_R", "t": 0.22},
+        {"type": "BallPocketed", "ball": 3, "pocket": "S_T", "t": 0.31}
+      ],
+      "expected": {"fouls": [], "groupAssignment": null, "continueTurn": true, "nextTurn": 0, "ballInHand": false, "outcome": "NONE", "outcomeCode": null, "winner": null}
+    },
+    {
+      "id": "R-BRK-02",
+      "kind": "rules",
+      "desc": "开球杆：首触合法 + 碰库 + 无进球 → 无犯规但换手（母球碰库也算满足 F3，只是没有延续）",
+      "basis": "03 §2.9 末行（否则换手）+ §2.2 F3 的 satisfied 允许 BallRailContact",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "3": [0.55, 0.33], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.008},
+        {"type": "BallRailContact", "ball": 11, "rail": "TOP_R", "t": 0.22}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-BRK-03",
+      "kind": "rules",
+      "desc": "开球杆空杆（事件流为空）→ F2-01 + 换手 + 对手自由球。验证『开球杆不豁免任何一类犯规』",
+      "basis": "03 §2.9（F1/F2/F3 照常生效）+ §2.2 F2-01 + §8 R-1",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [],
+      "expected": {
+        "fouls": ["F2-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-BRK-04",
+      "kind": "rules",
+      "desc": "开球杆：首触合法 + 碰库 + 母球落袋 → 仅 F1-01（不得同时报 F3-01，因为母球落袋本身满足 F3 的 satisfied）",
+      "basis": "03 §2.2（F3 的 satisfied 含 BallPocketed）+ §8 R-6",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.008},
+        {"type": "BallRailContact", "ball": 11, "rail": "TOP_R", "t": 0.22},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_TL", "t": 0.5}
+      ],
+      "expected": {
+        "fouls": ["F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-BRK-05",
+      "kind": "rules",
+      "desc": "开球杆首触黑 8（OPEN 台面）→ 首触非法。按仲裁语义（2026-12-02 D-Q1）：F2-03 = 未到打黑 8 时首触球为黑 8，含 OPEN 状态 → F2-03",
+      "basis": "D-Q1 裁决（判据变量 = 首触球身份）+ 03 §2.10 + §8 R-2。已由 team-lead 裁定为硬断言",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 8, "t": 0.01},
+        {"type": "BallRailContact", "ball": 8, "rail": "TOP_R", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": ["F2-03"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-BRK-06",
+      "kind": "rules",
+      "desc": "开球杆把黑 8 撞进（无其他球落袋）→ E0-01 归位、不判胜负；未进非 8 球 → 换手。黑 8 落在空着的脚点",
+      "basis": "03 §2.11.1（E0 短路 E1/E2）+ §2.6 步骤1 + §5 R5 + §8 R-10、R-24、R-26",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.008},
+        {"type": "BallRailContact", "ball": 11, "rail": "TOP_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_TR", "t": 0.35}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "RESPOT_EIGHT",
+        "outcomeCode": "E0-01",
+        "winner": null,
+        "respot": {"ball": 8, "expectedPos": [0.75, 0.25], "basis": "03 §2.6 步骤1：脚点未被占用"},
+        "notes": ["E0_RESPOT"]
+      }
+    },
+    {
+      "id": "R-BRK-07",
+      "kind": "rules",
+      "desc": "开球杆母球与黑 8 同杆落袋 → E0-01 必须压过 F1 的换手与 E2 的判负：outcome=RESPOT_EIGHT 且 ballInHand=true，**不得出现 LOSE**",
+      "basis": "03 §2.11.1（E0 短路）+ §5 R4 + §8 R-11、R-25",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.008},
+        {"type": "BallRailContact", "ball": 11, "rail": "TOP_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_TR", "t": 0.35},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_BL", "t": 0.4}
+      ],
+      "expected": {
+        "fouls": ["F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "RESPOT_EIGHT",
+        "outcomeCode": "E0-01",
+        "winner": null,
+        "respot": {"ball": 8, "expectedPos": [0.75, 0.25], "basis": "03 §2.6 步骤1：脚点未被占用"},
+        "notes": ["E0_RESPOT"]
+      }
+    },
+    {
+      "id": "R-BRK-08",
+      "kind": "rules",
+      "desc": "开球杆进黑 8 + 进一颗实色 → E0-01 归位不影响回合归属：进了≥1 颗非 8 球且无犯规 → 继续击球",
+      "basis": "03 §2.11.1（E0 后『回合归属照常走 §2.2/§2.4』）+ §2.6",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 1, "t": 0.008},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_TR", "t": 0.3},
+        {"type": "BallPocketed", "ball": 1, "pocket": "C_BR", "t": 0.45}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": true,
+        "nextTurn": 0,
+        "ballInHand": false,
+        "outcome": "RESPOT_EIGHT",
+        "outcomeCode": "E0-01",
+        "winner": null,
+        "respot": {"ball": 8, "expectedPos": [0.75, 0.25], "basis": "03 §2.6 步骤1：脚点未被占用"},
+        "notes": ["E0_RESPOT"]
+      }
+    },
+    {
+      "id": "R-BRK-09",
+      "kind": "rules",
+      "desc": "开球杆同杆进一颗实色与一颗花色 → groupAssignment === null（A.3.1 分支1：开球杆永不分配球组）",
+      "basis": "03 §2.11.3 分支1 + §8 R-30",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.33], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.01},
+        {"type": "BallPocketed", "ball": 11, "pocket": "S_B", "t": 0.3},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.42}
+      ],
+      "expected": {"fouls": [], "groupAssignment": null, "continueTurn": true, "nextTurn": 0, "ballInHand": false, "outcome": "NONE", "outcomeCode": null, "winner": null}
+    },
+    {
+      "id": "R-BRK-10",
+      "kind": "rules",
+      "desc": "开球杆首触合法，但只有母球落袋（无任何库边接触）→ 仅 F1-01，不得报 F3-01（落袋事件满足 F3 的 satisfied）",
+      "basis": "03 §2.2 F3（satisfied 含 BallPocketed）+ §8 R-6",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.6, 0.18], "8": [0.78, 0.25], "11": [0.7, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.008},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_TL", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": ["F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-GRP-01",
+      "kind": "rules",
+      "desc": "OPEN 台面、非开球、无犯规、进一颗实色 → 定组 [SOLIDS, STRIPES] 且同一杆判定延续为 true（验证『先定组再判延续』）",
+      "basis": "03 §2.11.3 分支4 + §2.4 + §8 R-8",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.78, 0.25], "11": [0.65, 0.35], "12": [0.7, 0.15]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 3},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.35}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": ["SOLIDS", "STRIPES"],
+        "continueTurn": true,
+        "nextTurn": 0,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null,
+        "notes": ["GROUP_ASSIGNED"]
+      }
+    },
+    {
+      "id": "R-GRP-02",
+      "kind": "rules",
+      "desc": "OPEN 同杆一实一花：实色 t=0.42、花色 t=0.38 → 取**落袋时间最早**的那颗 → 定为 STRIPES（不取数量多、不取离袋口近）",
+      "basis": "03 §2.11.3 分支4（t 升序）+ §8 R-32 + concept §10-13②",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.78, 0.25], "11": [0.65, 0.35], "12": [0.7, 0.15]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 4},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallPocketed", "ball": 11, "pocket": "C_TR", "t": 0.38},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.42}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": ["STRIPES", "SOLIDS"],
+        "continueTurn": true,
+        "nextTurn": 0,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null,
+        "notes": ["GROUP_ASSIGNED"]
+      }
+    },
+    {
+      "id": "R-GRP-03",
+      "kind": "rules",
+      "desc": "OPEN 同杆两色落袋且 t **完全相同**（伪造的平局）→ 按球号升序取 3 号（实色）→ 定为 SOLIDS；结果必须确定可复现",
+      "basis": "03 §2.11.3 分支4（x.t !== y.t ? x.t−y.t : x.ball−y.ball）+ §8 R-33",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.78, 0.25], "11": [0.65, 0.35], "12": [0.7, 0.15]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 4},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallPocketed", "ball": 12, "pocket": "C_TR", "t": 0.3},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": ["SOLIDS", "STRIPES"],
+        "continueTurn": true,
+        "nextTurn": 0,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null,
+        "notes": ["GROUP_ASSIGNED"]
+      }
+    },
+    {
+      "id": "R-GRP-04",
+      "kind": "rules",
+      "desc": "OPEN 台面本杆犯规（母球落袋）且同时进了一颗球 → groupAssignment === null（A.3.1 分支2：犯规杆不定组）。注：§8 R-31 原文用 F2-02 举例，但 OPEN 下 F2-02 不可达（见 D-Q8），故用同类『犯规杆』F1-01 验证同一分支",
+      "basis": "03 §2.11.3 分支2 + §8 R-31（举例已按 D-Q8 调整）",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.78, 0.25], "11": [0.65, 0.35], "12": [0.7, 0.15]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 5},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.3},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_TL", "t": 0.5}
+      ],
+      "expected": {
+        "fouls": ["F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-GRP-05",
+      "kind": "rules",
+      "desc": "OPEN 台面、无犯规、但一颗非 8 号球都没进 → groupAssignment === null（分支3），延续恒为 false（§2.4 g==='OPEN' 分支）",
+      "basis": "03 §2.11.3 分支3 + §2.4『OPEN 且未定组 → false』",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.78, 0.25], "11": [0.65, 0.35], "12": [0.7, 0.15]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 6},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_L", "t": 0.25}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-GRP-06",
+      "kind": "rules",
+      "desc": "球组已定（非 OPEN）时，同杆进己方球 → groupAssignment 必须为 null（定组只在 OPEN 时执行，不得重复分配/覆盖）",
+      "basis": "03 §2.3 标题（仅在 groupOfShooter==='OPEN' 时执行）+ §2.4",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.78, 0.25], "11": [0.65, 0.35]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 8},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.3}
+      ],
+      "expected": {"fouls": [], "groupAssignment": null, "continueTurn": true, "nextTurn": 0, "ballInHand": false, "outcome": "NONE", "outcomeCode": null, "winner": null}
+    },
+    {
+      "id": "R-CONT-01",
+      "kind": "rules",
+      "desc": "一杆同时进 3 颗对方球 + 1 颗自己球，无犯规 → 不犯规、对方球永久离台、自己球算数 → 继续击球",
+      "basis": "03 §2.4 + §5 R6",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.8, 0.3], "11": [0.65, 0.35], "12": [0.7, 0.15], "13": [0.55, 0.1]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 9},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 5}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallPocketed", "ball": 11, "pocket": "C_TL", "t": 0.2},
+        {"type": "BallPocketed", "ball": 12, "pocket": "C_BL", "t": 0.25},
+        {"type": "BallPocketed", "ball": 13, "pocket": "C_TR", "t": 0.3},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.35},
+        {"type": "BallRailContact", "ball": 0, "rail": "LEFT", "t": 0.5}
+      ],
+      "expected": {"fouls": [], "groupAssignment": null, "continueTurn": true, "nextTurn": 0, "ballInHand": false, "outcome": "NONE", "outcomeCode": null, "winner": null}
+    },
+    {
+      "id": "R-CONT-02",
+      "kind": "rules",
+      "desc": "首触合法但只进了对方球 → 不犯规、不换组、不给自由球，但击球者不获得连续击球权（换手）",
+      "basis": "03 §2.4（无己方球落袋 → false）+ concept 附录 A.3 末条 + §8 R-16",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.8, 0.3], "11": [0.65, 0.35]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 10},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_R", "t": 0.18},
+        {"type": "BallPocketed", "ball": 11, "pocket": "C_TL", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F1-01",
+      "kind": "rules",
+      "desc": "已定组实色：首触合法 + 碰库 + 母球落袋 → 仅 F1-01，换手 + 对手自由球",
+      "basis": "03 §2.2 F1 + §2.10 + §8 R-6",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "5": [0.6, 0.35], "8": [0.8, 0.25], "11": [0.7, 0.15]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 11},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 4}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_TL", "t": 0.4}
+      ],
+      "expected": {
+        "fouls": ["F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F2-01",
+      "kind": "rules",
+      "desc": "空杆（事件流为空）→ F2-01，换手 + 自由球；不崩、不重试（03 §5 R1）",
+      "basis": "03 §2.2 F2-01 + §5 R1 + §8 R-1",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.7, 0.15]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 12},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [],
+      "expected": {
+        "fouls": ["F2-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F2-02",
+      "kind": "rules",
+      "desc": "已定组实色、首触花色（11）→ F2-02",
+      "basis": "03 §2.2 F2-02 + §8 R-3",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.65, 0.35]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 13},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.05},
+        {"type": "BallRailContact", "ball": 11, "rail": "TOP_R", "t": 0.2}
+      ],
+      "expected": {
+        "fouls": ["F2-02"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F2-03",
+      "kind": "rules",
+      "desc": "OPEN 台面（非开球）首触黑 8 → F2-03（未到打黑 8 时首触球为黑 8）",
+      "basis": "D-Q1 裁决（判据变量 = 首触球身份）+ 03 §2.10 + §8 R-2。已裁定为硬断言",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.65, 0.35]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 14},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 8, "t": 0.05},
+        {"type": "BallRailContact", "ball": 8, "rail": "TOP_R", "t": 0.2}
+      ],
+      "expected": {
+        "fouls": ["F2-03"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F2-04",
+      "kind": "rules",
+      "desc": "已进入打黑 8（onEight=true）却首触花色 9 号 → 按仲裁语义判 F2-02（已有球组 + 首触球属对方球组）。⚠️ 本条与 03 §8 R-4 的原文（『onEight 时首触非 8 → F2-03』）不一致，已登记 D-Q1b，待 03 同步修订",
+      "basis": "D-Q1 裁决（F2-02 = 已有球组时首触球为对方球组；判据变量是首触球身份，不是击球者是否在打黑 8）。与 §8 R-4 冲突见 D-Q1b",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "8": [0.5, 0.25], "9": [0.7, 0.4]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 20},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": true, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 2}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 9, "t": 0.05},
+        {"type": "BallRailContact", "ball": 9, "rail": "TOP_R", "t": 0.2}
+      ],
+      "expected": {
+        "fouls": ["F2-02"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F2-05",
+      "kind": "rules",
+      "desc": "已定组实色但尚未 onEight，首触黑 8 → F2-03（未到打黑 8 时首触球为黑 8）",
+      "basis": "D-Q1 裁决 + 03 §2.10。已裁定为硬断言。注：§3 的 groupOf(8) 实际返回 'STRIPES'（与注释『8 号不在任何组』矛盾，D-Q14），两种实现读法都判非法，只是码不同——本用例锁 F2-03",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.8, 0.25], "10": [0.65, 0.35]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 15},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 8, "t": 0.05},
+        {"type": "BallRailContact", "ball": 8, "rail": "TOP_R", "t": 0.2}
+      ],
+      "expected": {
+        "fouls": ["F2-03"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F3-01",
+      "kind": "rules",
+      "desc": "首触合法，但首触之后既无球碰库也无球落袋 → F3-01",
+      "basis": "03 §2.2 F3 + §8 R-5",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.7, 0.15]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 16},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [{"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05}],
+      "expected": {
+        "fouls": ["F3-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-F3-02",
+      "kind": "rules",
+      "desc": "首触合法后只有落袋、没有库边接触 → F3 的 satisfied 成立，**不得**报 F3-01，且进己方球 → 继续击球",
+      "basis": "03 §2.2 F3（satisfied = BallRailContact **或** BallPocketed）",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.7, 0.15]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 17},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.2}
+      ],
+      "expected": {"fouls": [], "groupAssignment": null, "continueTurn": true, "nextTurn": 0, "ballInHand": false, "outcome": "NONE", "outcomeCode": null, "winner": null}
+    },
+    {
+      "id": "R-MULTI-01",
+      "kind": "rules",
+      "desc": "同一杆同时犯 F2-02（首触对方球）与 F1-01（母球落袋）→ fouls 含两者，且 fouls[0] 必须是 F2-*（文案优先级），不得再报 F3-01",
+      "basis": "03 §2.2（三类独立计算 + 文案优先级 F2-02 > F1-01 > F3-01）+ §8 R-7",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.65, 0.35]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 18},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 11, "t": 0.05},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_TL", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": ["F2-02", "F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-MULTI-02",
+      "kind": "rules",
+      "desc": "空杆 + 母球落袋（无任何球-球碰撞）→ fouls = [F2-01, F1-01]；F3 **不参与**判定（firstHit 未定义时 §2.2 的 F3 代码块整体跳过）",
+      "basis": "03 §2.2（F3 仅在 firstHit !== undefined 时判定）+ 文案优先级 F2-01 > F1-01",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.55, 0.2], "8": [0.8, 0.25], "11": [0.7, 0.15]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 19},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [{"type": "BallPocketed", "ball": 0, "pocket": "C_TL", "t": 0.3}],
+      "expected": {
+        "fouls": ["F2-01", "F1-01"],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": true,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-E1-01",
+      "kind": "rules",
+      "desc": "已在打黑 8、首触黑 8、无犯规、黑 8 落袋 → 击球者胜（E1-01）",
+      "basis": "03 §2.11.2 第三分支 + §2.10 E1-01 + §8 R-12、R-29",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "8": [0.5, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 30},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": true, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 1}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 8, "t": 0.05},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_BR", "t": 0.2}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": null,
+        "nextTurn": null,
+        "ballInHand": false,
+        "outcome": "WIN",
+        "outcomeCode": "E1-01",
+        "winner": 0
+      }
+    },
+    {
+      "id": "R-F4-01",
+      "kind": "rules",
+      "desc": "非开球杆、尚未 onEight、无犯规、黑 8 落袋（由己方球撞入，首触合法）→ 击球者负（F4-01）",
+      "basis": "03 §2.11.2 第一分支 + §2.10 F4-01 + §8 R-14、R-27",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.8, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 31},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 2}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallBallCollision", "a": 3, "b": 8, "t": 0.15},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_TR", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": null,
+        "nextTurn": null,
+        "ballInHand": false,
+        "outcome": "LOSE",
+        "outcomeCode": "F4-01",
+        "winner": 1
+      }
+    },
+    {
+      "id": "R-F4-02",
+      "kind": "rules",
+      "desc": "已在打黑 8、黑 8 落袋、但母球同杆落袋（F1-01）→ 击球者负（F4-02）。ballInHand 按 §2.11.3 第 7 步为 true，但其后果被 GAME_OVER 吸收",
+      "basis": "03 §2.11.2 第二分支 + §2.5 E2 情形2 + §8 R-13、R-28",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "8": [0.5, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 32},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": true, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 1}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 8, "t": 0.05},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_BR", "t": 0.2},
+        {"type": "BallPocketed", "ball": 0, "pocket": "C_BL", "t": 0.35}
+      ],
+      "expected": {
+        "fouls": ["F1-01"],
+        "groupAssignment": null,
+        "continueTurn": null,
+        "nextTurn": null,
+        "ballInHand": true,
+        "outcome": "LOSE",
+        "outcomeCode": "F4-02",
+        "winner": 1
+      }
+    },
+    {
+      "id": "R-F4-03",
+      "kind": "rules",
+      "desc": "尚未 onEight、首触就是黑 8（F2-03）、黑 8 落袋 → 走 §2.11.2 的**第一分支**（onEight===false 优先于 hasFoul）→ F4-01，而不是 F4-02",
+      "basis": "03 §2.11.2（if onEight===false → F4-01；else if hasFoul → F4-02）+ §2.5 E2 情形1 + D-Q1 裁决（首触黑 8 → F2-03）",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.8, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 33},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 2}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 8, "t": 0.05},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_BR", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": ["F2-03"],
+        "groupAssignment": null,
+        "continueTurn": null,
+        "nextTurn": null,
+        "ballInHand": true,
+        "outcome": "LOSE",
+        "outcomeCode": "F4-01",
+        "winner": 1
+      }
+    },
+    {
+      "id": "R-F4-04",
+      "kind": "rules",
+      "desc": "同杆先打进己方最后一颗球（3 号，t=0.3）再打进黑 8（t=0.45）→ 快照 onEight=false，所以黑 8 非法 → 判负 F4-01，**不需要**判断两颗球谁先落袋",
+      "basis": "03 §2.1 采集时机注 + §2.11.2『关键』段 + §5 R3 + §8 R-15",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.6, 0.2], "8": [0.8, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 34},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 2}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 3, "pocket": "C_BR", "t": 0.3},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_TR", "t": 0.45}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": null,
+        "nextTurn": null,
+        "ballInHand": false,
+        "outcome": "LOSE",
+        "outcomeCode": "F4-01",
+        "winner": 1
+      }
+    },
+    {
+      "id": "R-NEG-01",
+      "kind": "rules",
+      "desc": "口径用例：同一子步内母球先后接触两颗球（同 t）→ 只按**第一条**母球碰撞判首触，不产生任何“连击/双碰”类犯规；fouls 为空",
+      "basis": "03 §2.8（连击/双碰/推杆本作不存在）+ §2.2（firstHit 取事件流**第一条**母球碰撞）",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.5, 0.25], "5": [0.6, 0.25], "8": [0.85, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 40},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.2},
+        {"type": "BallBallCollision", "a": 0, "b": 5, "t": 0.2},
+        {"type": "BallRailContact", "ball": 5, "rail": "BOTTOM_R", "t": 0.4}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-NEG-02",
+      "kind": "rules",
+      "desc": "口径用例：母球与同一颗球两次接触（不同 t，物理上不可能但实现必须不产生额外犯规代码）→ 仍只按第一条碰撞判首触，fouls 为空",
+      "basis": "03 §2.8（推杆/连击不存在）+ §2.2",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.5, 0.25], "8": [0.85, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 41},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 2}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.1},
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.15},
+        {"type": "BallRailContact", "ball": 3, "rail": "TOP_R", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-NEG-03",
+      "kind": "rules",
+      "desc": "口径用例：一杆内多次库边接触（含袋唇）不产生任何“球出台/未达四球碰库”类犯规；fouls 为空（03 §2.8 的整张表都不得有实现）",
+      "basis": "03 §2.8（球出台、开球未达四球碰库均不判定）",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "3": [0.5, 0.25], "8": [0.85, 0.25]},
+        "state": {"group": ["SOLIDS", "STRIPES"], "turn": 0, "isBreakShot": false, "winner": null, "pendingBallInHand": false, "shotIndex": 42},
+        "snapshot": {"shooter": 0, "groupOfShooter": "SOLIDS", "onEight": false, "isBreakShot": false, "cueBallPos": [0.25, 0.25], "ballsRemaining": 2}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 3, "t": 0.05},
+        {"type": "BallRailContact", "ball": 3, "rail": "TOP_L", "t": 0.1},
+        {"type": "BallRailContact", "ball": 3, "rail": "LEFT", "t": 0.2},
+        {"type": "BallRailContact", "ball": 3, "rail": "BOTTOM_L", "t": 0.3}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "NONE",
+        "outcomeCode": null,
+        "winner": null
+      }
+    },
+    {
+      "id": "R-RESPOT-01",
+      "kind": "rules",
+      "desc": "E0 归位：脚点 (0.75,0.25) 被 1 号球占据、候选 n=1 的 x=0.77272727 被 2 号球占据 → 黑 8 落到 n=2 的 x=0.79545455（03 §2.6 步骤2 逐次 +d）",
+      "basis": "03 §2.6（候选序列与『空位』定义）+ §8 R-20、R-24",
+      "setup": {
+        "balls": {"0": [0.25, 0.25], "1": [0.75, 0.25], "2": [0.77272727, 0.25], "8": [0.78, 0.4]},
+        "state": {"group": [null, null], "turn": 0, "isBreakShot": true, "winner": null, "pendingBallInHand": false, "shotIndex": 0},
+        "snapshot": {"shooter": 0, "groupOfShooter": "OPEN", "onEight": false, "isBreakShot": true, "cueBallPos": [0.25, 0.25], "ballsRemaining": 3}
+      },
+      "events": [
+        {"type": "BallBallCollision", "a": 0, "b": 1, "t": 0.008},
+        {"type": "BallRailContact", "ball": 1, "rail": "TOP_R", "t": 0.2},
+        {"type": "BallPocketed", "ball": 8, "pocket": "C_TR", "t": 0.35}
+      ],
+      "expected": {
+        "fouls": [],
+        "groupAssignment": null,
+        "continueTurn": false,
+        "nextTurn": 1,
+        "ballInHand": false,
+        "outcome": "RESPOT_EIGHT",
+        "outcomeCode": "E0-01",
+        "winner": null,
+        "respot": {"ball": 8, "expectedPos": [0.79545455, 0.25], "basis": "03 §2.6 步骤2：n=1 被球2占据（距 0）→ n=2", "tolerance": 1e-06},
+        "notes": ["E0_RESPOT"]
+      }
+    },
+    {
+      "id": "R-PLACE-01",
+      "kind": "placement",
+      "desc": "把母球放在角袋捕获圆内 (r, r)=(0.01136364, 0.01136364)：与 C_TL 圆心距 0.0160706 < R_c 0.02386364 → 非法（POCKET_CAPTURE）",
+      "basis": "03 §2.7 第2条 + 01 §2.4 袋口表 + §8 R-17",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.6, 0.2], "8": [0.8, 0.25]}, "placement": {"pos": [0.01136364, 0.01136364], "isSetupBreak": false}},
+      "expected": {"placementValid": false, "rejectReason": "POCKET_CAPTURE"}
+    },
+    {
+      "id": "R-PLACE-02",
+      "kind": "placement",
+      "desc": "与 1 号球球心距 = 1.9r（< 2r）→ 非法（OVERLAP）",
+      "basis": "03 §2.7 第3条 + §8 R-18 下界",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.5, 0.25], "8": [0.8, 0.25]}, "placement": {"pos": [0.52159091, 0.25], "isSetupBreak": false}},
+      "expected": {"placementValid": false, "rejectReason": "OVERLAP"}
+    },
+    {
+      "id": "R-PLACE-03",
+      "kind": "placement",
+      "desc": "与 1 号球球心距 = 2.1r（> 2r）→ 合法",
+      "basis": "03 §2.7 第3条 + §8 R-18 上界",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.5, 0.25], "8": [0.8, 0.25]}, "placement": {"pos": [0.52386364, 0.25], "isSetupBreak": false}},
+      "expected": {"placementValid": true, "rejectReason": null}
+    },
+    {
+      "id": "R-PLACE-04",
+      "kind": "placement",
+      "desc": "开球初始摆球 x=0.3 > 0.25 → 非法（NOT_IN_KITCHEN）",
+      "basis": "03 §2.7 第4条 + §8 R-19",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.75, 0.25], "8": [0.78, 0.25]}, "placement": {"pos": [0.3, 0.25], "isSetupBreak": true}},
+      "expected": {"placementValid": false, "rejectReason": "NOT_IN_KITCHEN"}
+    },
+    {
+      "id": "R-PLACE-05",
+      "kind": "placement",
+      "desc": "开球初始摆球 x=0.25（边界，条件为 p.x > 0.25 才非法，故等号合法）→ 合法",
+      "basis": "03 §2.7 第4条（严格大于）+ §8 R-19（含等号）",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.75, 0.25], "8": [0.78, 0.25]}, "placement": {"pos": [0.25, 0.25], "isSetupBreak": true}},
+      "expected": {"placementValid": true, "rejectReason": null}
+    },
+    {
+      "id": "R-PLACE-06",
+      "kind": "placement",
+      "desc": "自由球放在 x = r（左库内缩边界，条件为 p.x < r 才非法，故等号合法）→ 合法",
+      "basis": "03 §2.7 第1条（严格小于）+ 01 §2.2 库边内缩 = r",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.6, 0.2], "8": [0.8, 0.25]}, "placement": {"pos": [0.01136364, 0.25], "isSetupBreak": false}},
+      "expected": {"placementValid": true, "rejectReason": null}
+    },
+    {
+      "id": "R-PLACE-07",
+      "kind": "placement",
+      "desc": "自由球放在 x=0.9（脚库一侧、远离厨房）→ 合法。证明『自由球全台可放』，厨房限制只作用于开球初始摆球",
+      "basis": "03 §2.7 末条（自由球无厨房限制）+ concept §10-3 + 99 §D-3",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.6, 0.2], "8": [0.78, 0.25]}, "placement": {"pos": [0.9, 0.25], "isSetupBreak": false}},
+      "expected": {"placementValid": true, "rejectReason": null}
+    },
+    {
+      "id": "R-PLACE-08",
+      "kind": "placement",
+      "desc": "自由球与黑 8 球心距 0.02 < 2r → 非法（黑 8 也是 ON_TABLE 球，03 §5 R8）",
+      "basis": "03 §2.7 第3条（b.id !== 0 且 ON_TABLE）+ §5 R8",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.6, 0.2], "8": [0.5, 0.25]}, "placement": {"pos": [0.52, 0.25], "isSetupBreak": false}},
+      "expected": {"placementValid": false, "rejectReason": "OVERLAP"}
+    },
+    {
+      "id": "R-PLACE-09",
+      "kind": "placement",
+      "desc": "自由球放在中袋唇边 (0.5, r)：球心距袋口弦 = r → 非法（POCKET_CAPTURE，03 §2.7 第 2b 条唇边缓冲）。注意它**不在捕获圆内**：S_T 圆心 (0.5,−0.025)，实距 0.03636364 > R_s 0.025（捕获圆与弦相切、整体在台外）。本例验证的是唇边规则，不是捕获圆",
+      "basis": "03 §2.7 第2条 + 01 §2.4 中袋表",
+      "setup": {"balls": {"0": [0.25, 0.25], "1": [0.6, 0.2], "8": [0.8, 0.25]}, "placement": {"pos": [0.5, 0.01136364], "isSetupBreak": false}},
+      "expected": {"placementValid": false, "rejectReason": "POCKET_CAPTURE"}
+    }
+  ]
+}
