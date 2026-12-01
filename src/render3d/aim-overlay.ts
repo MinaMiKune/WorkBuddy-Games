@@ -52,8 +52,9 @@ export class AimOverlay {
     angle: number,
     aim: AimTarget | null,
     power: number,
+    charging: boolean,
   ): void {
-    this.group.visible = visible && cuePos !== null
+    this.group.visible = visible && charging && cuePos !== null
     if (!this.group.visible || !cuePos) return
 
     const cue = physicsToWorld(cuePos.x, cuePos.y, BALL_RADIUS_M)
@@ -64,8 +65,8 @@ export class AimOverlay {
     this.placeLine(this.cueLine, cue, dir, len)
 
     // 球杆只在蓄力时出现（静态时台面上不留一根杆）
-    this.cueStick.visible = power > 0
-    const pullback = 0.12 + power * 0.45
+    this.cueStick.visible = charging
+    const pullback = 0.12 + Math.max(0, Math.min(1, power)) * 0.45
     this.cueStick.position.copy(cue).addScaledVector(dir, -pullback)
     this.cueStick.position.y = BALL_RADIUS_M * 1.1
     this.cueStick.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir.clone().negate())

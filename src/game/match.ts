@@ -187,7 +187,7 @@ export class MatchController {
 
   // ── 暂停 / 退出 ───────────────────────────────────────────
   pause(): void {
-    if (this.phase === 'SHOT_IN_FLIGHT' || this.phase === 'PAUSED' || this.phase === 'GAME_OVER') return
+    if (this.phase === 'PAUSED' || this.phase === 'GAME_OVER') return
     this.resumePhase = this.phase
     this.phase = 'PAUSED'
   }

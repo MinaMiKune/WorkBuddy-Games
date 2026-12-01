@@ -49,6 +49,7 @@ export class App {
 
   private angle = 0
   private power = 0
+  private charging = false
   private topSpin = 0.4
   private sideSpin = 0
   private aiTimer = 0
@@ -71,6 +72,7 @@ export class App {
     this.hud = new Hud(root, {
       onPause: () => this.pause(),
       onCamera: () => this.cycleCamera(),
+      onQuit: () => this.quitToMenu(),
       onSpin: (top, side) => {
         this.topSpin = top
         this.sideSpin = side
@@ -80,6 +82,12 @@ export class App {
     this.badges = new BadgeLayer(root)
     this.input = new InputController(canvas, this.render.rig, {
       onCharge: (angle, power) => this.onCharge(angle, power),
+      onChargeStart: () => {
+        this.charging = true
+      },
+      onChargeEnd: () => {
+        this.charging = false
+      },
       onFire: (angle, power) => this.fire(angle, power),
       onCancel: () => {
         this.power = 0
@@ -142,6 +150,9 @@ export class App {
     this.pottedByPlayer = 0
     this.startedAt = performance.now()
     this.aiTimer = 0
+    this.angle = 0
+    this.power = 0
+    this.charging = false
     this.screens.hide()
     this.audio.unlock()
     this.audio.startAmbience()
@@ -155,17 +166,23 @@ export class App {
 
   private quitToMenu(): void {
     this.inMenu = true
+    this.power = 0
+    this.charging = false
     this.audio.stopAll()
     this.screens.mainMenu()
+    this.hud.setPower(0, true)
   }
 
   private pause(): void {
     if (this.inMenu) return
+    if (this.match.phase === 'GAME_OVER') return
     if (this.screens.isOpen) {
       this.screens.hide()
       this.match.resume()
       return
     }
+    this.power = 0
+    this.charging = false
     this.match.pause()
     this.screens.pause()
   }
@@ -315,6 +332,7 @@ export class App {
         this.angle,
         aim,
         this.power,
+        this.charging,
       )
       this.input.setPlacementMode(this.match.phase === 'AWAITING_PLACEMENT')
       this.hud.update(this.match)

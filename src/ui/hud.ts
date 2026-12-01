@@ -9,6 +9,7 @@ import { groupOf } from '../rules/groups'
 export interface HudCallbacks {
   onPause: () => void
   onCamera: () => void
+  onQuit: () => void
   onSpin: (top: number, side: number) => void
 }
 
@@ -39,7 +40,8 @@ export class Hud {
     right.className = 'btnrow'
     this.cameraBtn = button('视角', cb.onCamera)
     const pauseBtn = button('暂停', cb.onPause)
-    right.append(this.cameraBtn, pauseBtn)
+    const quitBtn = button('退出', cb.onQuit)
+    right.append(this.cameraBtn, pauseBtn, quitBtn)
     top.append(left, right)
 
     const bottom = document.createElement('div')

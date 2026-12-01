@@ -69,6 +69,19 @@ describe('M4 · 哑巴对局（无渲染无 DOM 打完一局）', () => {
     expect(m.phase).toBe('AIMING')
   })
 
+  it('飞行中暂停会冻结球局，恢复后继续从同一阶段计时', () => {
+    const m = new MatchController(11, 'LOCAL')
+    driveShot(m, makeRng(11))
+    expect(m.phase).toBe('SHOT_IN_FLIGHT')
+    const before = m.world.balls.map((b) => [b.pos.x, b.pos.y])
+    m.pause()
+    expect(m.phase).toBe('PAUSED')
+    m.update(1 / 60)
+    expect(m.world.balls.map((b) => [b.pos.x, b.pos.y])).toEqual(before)
+    m.resume()
+    expect(m.phase).toBe('SHOT_IN_FLIGHT')
+  })
+
   it('同一串命令在不同 dt 切分下结果逐位一致', () => {
     const run = (dt: number): number[] => {
       const m = new MatchController(7, 'LOCAL')
