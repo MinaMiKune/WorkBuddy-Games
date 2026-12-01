@@ -41,6 +41,7 @@ export class BadgeLayer {
     showAll: boolean,
     rect: { left: number; top: number },
   ): void {
+    const placed: { left: number; right: number; top: number; bottom: number }[] = []
     for (let i = 0; i < this.badges.length; i += 1) {
       const badge = this.badges[i]!
       const b = balls[i]
@@ -69,14 +70,47 @@ export class BadgeLayer {
       }
 
       const color = BALL_COLORS[b.id] ?? '#888'
+      const label = String(b.id)
+      const badgeW = Math.max(20, label.length * 7 + 10)
+      const badgeH = 20
+      const dx = dBall * 0.7 + 8
+      const dy = dBall * 0.7 + 6
+      const candidates: readonly (readonly [number, number])[] = showAll
+        ? [[sx + dx, sy - dy]]
+        : [
+            [sx + dx, sy - dy],
+            [sx - dx, sy - dy],
+            [sx + dx, sy + dy],
+            [sx - dx, sy + dy],
+          ]
+
+      let chosen: { x: number; y: number; box: (typeof placed)[number] } | null = null
+      for (const [x, y] of candidates) {
+        const box = { left: x - badgeW / 2, right: x + badgeW / 2, top: y - badgeH / 2, bottom: y + badgeH / 2 }
+        const outside =
+          box.left < rect.left || box.right > rect.left + width || box.top < rect.top || box.bottom > rect.top + height
+        const overlaps = placed.some(
+          (p) => box.left < p.right + 2 && box.right + 2 > p.left && box.top < p.bottom + 2 && box.bottom + 2 > p.top,
+        )
+        if (!outside && (!overlaps || showAll)) {
+          chosen = { x, y, box }
+          break
+        }
+      }
+      if (!chosen) {
+        // 球阵过密时宁可暂时隐藏，也不让号码层叠成一片遮住球体贴图。
+        badge.el.style.display = 'none'
+        continue
+      }
+
       badge.el.style.display = 'flex'
       badge.el.style.background = 'rgba(12,15,20,0.82)'
       badge.el.style.color = '#f0ede6'
       badge.el.style.border = `1px solid ${color}`
-      badge.el.textContent = String(b.id)
-      // 放在球的右上方，避免压住球本身
-      badge.el.style.left = `${sx + dBall * 0.7 + 8}px`
-      badge.el.style.top = `${sy - dBall * 0.7 - 6}px`
+      badge.el.textContent = label
+      badge.el.style.left = `${chosen.x}px`
+      badge.el.style.top = `${chosen.y}px`
+      placed.push(chosen.box)
     }
   }
 

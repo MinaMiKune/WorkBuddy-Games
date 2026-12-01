@@ -61,8 +61,9 @@ export class Render3D {
     this.scene.add(ambient)
 
     // 唯一主光：台子上方那盏吊灯
-    this.spot = new THREE.SpotLight('#ffe9c4', 7, 12, Math.PI / 4.2, 0.45, 1.2)
-    this.spot.position.set(0, 2.6, 0)
+    this.spot = new THREE.SpotLight('#ffe9c4', 6, 12, Math.PI / 4.2, 0.45, 1.2)
+    // 与俯视相机错开，避免灯—球心—相机共线形成遮住整颗球贴图的白色正反射。
+    this.spot.position.set(-0.65, 2.6, 0.45)
     this.spot.target.position.set(0, 0, 0)
     this.scene.add(this.spot, this.spot.target)
 

@@ -26,10 +26,12 @@ export function buildBalls(): BallMeshes {
   for (let id = 0; id < 16; id += 1) {
     const material = new THREE.MeshPhysicalMaterial({
       map: makeBallTexture(id),
-      roughness: 0.15,
+      roughness: 0.26,
       metalness: 0,
-      clearcoat: 0.8,
-      clearcoatRoughness: 0.12,
+      // 保留树脂球的薄清漆反射，但不能让俯视高光盖掉球体底色与号码贴图。
+      clearcoat: 0.3,
+      clearcoatRoughness: 0.28,
+      specularIntensity: 0.65,
     })
     const mesh = new THREE.Mesh(geometry, material)
     mesh.castShadow = true
